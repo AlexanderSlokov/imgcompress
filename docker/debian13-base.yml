@@ -1,0 +1,131 @@
+# syntax=dhi.io/build:2-debian13
+#
+# Custom runtime base image definition for imgcompress.
+#
+# Origin:
+#   This file adapts the official Docker Hardened Images (DHI) Debian 13 Base
+#   definition under the Apache-2.0 license:
+#   https://github.com/docker-hardened-images/catalog/blob/main/image/debian-base/debian-13/13.yaml
+#
+# Purpose:
+#   Replace the manual runtime library extraction script (scripts/extract_deps.sh)
+#   and SysV init stubs in Dockerfile with a declarative Debian 13 runtime image.
+#
+# Related proposal:
+#   docs/explanation/rfc/rfc-001-debian13-runtime-base.md
+
+name: imgcompress Debian 13 Runtime Base
+# Maintainer note: Replace the image name below with the target registry path
+# if you publish this base image to a container registry.
+image: karimz1/imgcompress-base
+variant: runtime
+tags:
+  - trixie-debian13
+  - latest
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2025-08-09"
+  end-of-life: "2028-08-09"
+vars:
+  DEBIAN_EPOCH_MAJOR_MINOR_VERSION: "5.2"
+  DEBIAN_EPOCH_MAJOR_VERSION: "5"
+  DEBIAN_EPOCH_VERSION: 5.2.37
+  DHI_TAGS_OVERWRITE: "true"
+  VERSION: 5.2.37-2+deb13u0+dhi1
+contents:
+  repositories:
+    # Primary DHI hardened repository for Debian 13 (Trixie).
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] https://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    # BEGIN: Official DHI Debian 13 Base packages
+    # Keep this section aligned with:
+    # https://github.com/docker-hardened-images/catalog/blob/main/image/debian-base/debian-13/13.yaml
+    - '!libelogind0'
+    - '!mawk'
+    - '!original-awk'
+    - base-files
+    - bash
+    - ca-certificates
+    - coreutils
+    - findutils
+    - gnu-which
+    - gzip
+    - ncurses-bin
+    - ncurses-term
+    - tar
+    - tzdata
+    # END: Official DHI Debian 13 Base packages
+
+    # BEGIN: imgcompress runtime OS dependencies
+    #
+    # Included packages:
+    # - dumb-init: Runs as PID 1 in ENTRYPOINT to forward signals and reap zombie processes.
+    # - ghostscript: Provides /usr/bin/gs so Pillow can rasterize EPS and PS files.
+    #   APT automatically installs all transitive dependencies of ghostscript, including
+    #   libgs10, libgs10-common, fonts-urw-base35, poppler-data, and required .so files.
+    # - libgomp1: Provides the GNU OpenMP runtime library for onnxruntime and rembg.
+    # - libstdc++6: Provides the GNU C++ standard runtime library for onnxruntime and
+    #   compiled Python extensions.
+    - dumb-init
+    - ghostscript
+    - libgomp1
+    - libstdc++6
+    #
+    # Omitted packages (and why we removed them from the previous Dockerfile list):
+    #
+    # 1. Image format libraries:
+    #    libjpeg62-turbo, libpng16-16 (libpng16-16t64 on Debian 13), libtiff6, libwebp7,
+    #    libopenjp2-7, libimagequant0, libheif1, liblcms2-2, libfreetype6, libharfbuzz0b,
+    #    libfribidi0, libxcb1, zlib1g, and libgif7.
+    #    - Python packages in requirements.txt (pillow, pillow_heif, pyheif, pypdfium2)
+    #      install pre-built manylinux wheels. Each wheel bundles its own shared libraries.
+    #    - The previous scripts/extract_deps.sh script ran ldd only on /usr/bin/gs.
+    #      It did not copy standalone OS packages such as libheif1, libimagequant0,
+    #      libwebp7, or libgif7 into the final runtime image.
+    #    - APT automatically installs every shared library that /usr/bin/gs requires
+    #      (such as libjpeg62-turbo, libpng16-16t64, libtiff6, libopenjp2-7, liblcms2-2,
+    #      libfreetype6, and zlib1g) as a transitive dependency of ghostscript.
+    #    - Omitting unused OS libraries reduces image size and removes unnecessary CVE
+    #      surface. In particular, libheif1 pulls video codec packages (libde265, libdav1d,
+    #      libaom3) that often receive security advisories.
+    #    - Note: libimagequant0 does not exist in dhi.io/deb/debian/main.
+    #
+    # 2. Debian Python, pip, setuptools, and wheel packages:
+    #    - The current Dockerfile uses uv to install standalone Python 3.11 into
+    #      /container/python and copies it to the final stage.
+    #    - Adding Debian python-3.11 here would create two Python runtimes in the final
+    #      image and double the Python CVE surface.
+    #    - The runtime container does not install Python packages, so it does not need
+    #      pip, setuptools, or wheel.
+    #    - If the maintainer decides to replace uv standalone Python with DHI Python 3.11,
+    #      see docs/explanation/rfc/rfc-001-debian13-runtime-base.md for that option.
+    # END: imgcompress runtime OS dependencies
+accounts:
+  run-as: nonroot
+  users:
+    - name: nonroot
+      uid: 65532
+      gid: 65532
+  groups:
+    - name: nonroot
+      gid: 65532
+      members:
+        - nonroot
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: dhi
+  id-like: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
+annotations:
+  org.opencontainers.image.description: Minimal Debian 13 runtime base image for imgcompress
+  org.opencontainers.image.licenses: GPL-3.0-or-later
+cmd:
+  - /bin/bash

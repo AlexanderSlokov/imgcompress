@@ -29,85 +29,19 @@ RUN pnpm run build
 
 # Stage 2: PYTHON BACKEND BUILD
 # ------------------------------------------------------------------------------------------
-# Intent: Fallback to debian-base:trixie-debian13-dev because dhi.io/python:3.11-debian13 is 
-# currently affected by CVE-2026-6100 (CVSS 9.1) without an upstream patch.
-# Ref: https://scout.docker.com/vulnerabilities/id/CVE-2026-6100
-FROM dhi.io/debian-base:trixie-debian13-dev@sha256:41cc0e62bbb3b8cbb29deb40c987e55577cf98c4d00ede32b40159a1a4d87565 AS backend-build-stage
+# Reuse the declarative runtime-base target (docker/debian13-base.yml) as the backend
+# builder. It already provides bash, coreutils, ca-certificates, libstdc++6, and libgomp1,
+# so this stage needs zero apt-get calls and zero external -dev base images.
+FROM runtime-base AS backend-build-stage
 
 # Use 'uv' for high-performance Python package management instead of standard pip.
 # Ref: https://github.com/astral-sh/uv
 COPY --from=dhi.io/uv:0.11.18-debian13@sha256:be1c2d5905075a57885f83a04f4f64eab0d4b99c4695803d9a707a7fd448152d /uv /uvx /bin/
 
-# 🧩 Install system dependencies required for full Pillow image format support
-#
-# This layer installs libraries that enable reading/writing many image formats:
-#   - libjpeg, libpng, libtiff, libwebp, libopenjp2: common raster formats (JPEG, PNG, TIFF, WebP, JPEG2000)
-#   - libimagequant: high-quality PNG quantization
-#   - libheif: enables HEIF / HEIC / AVIF image decoding
-#   - ghostscript: enables reading vector formats like .EPS, .PS, and .PDF
-#   - liblcms2, libfreetype, libharfbuzz, libfribidi: color management + advanced text rendering
-#   - libxcb, zlib, libgif: core compression and GIF/X11 support
-#
-# Together, these libraries ensure Pillow (PIL) can handle nearly every major image type used in production.
-# But I haven't tested all in CI, yet.
-
-# Feature: Docker cache mounts for faster builds.
-# (apt doesn't need to resolve again after first successful run)
-RUN rm -f /etc/apt/apt.conf.d/docker-clean; \
-    echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-
-# Workaround: BuildKit 'COPY' cannot dynamically resolve host-architecture triplet 
-# paths (e.g. x86_64 vs aarch64). We export the matching directory to a predictable 
-# path (/dpkg-export) to facilitate architecture-agnostic multi-arch copying later.
-#
-# Strategy: Runtime Closure Extractor (ldd + dpkg-L hybrid)
-# Ref: extract_deps.sh
-COPY scripts/extract_deps.sh /tmp/extract_deps.sh
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    set -eux; \
-    \
-    # Stub SysV init helpers so postinst scripts don't crash in a container.
-    # x11-common (a ghostscript transitive dep) calls both update-rc.d and invoke-rc.d
-    # in its postinst, but neither exists in a minimal image without sysvinit/openrc.
-    printf '#!/bin/sh\nexit 0\n'   > /usr/sbin/update-rc.d && chmod +x /usr/sbin/update-rc.d; \
-    printf '#!/bin/sh\nexit 0\n'   > /usr/sbin/invoke-rc.d && chmod +x /usr/sbin/invoke-rc.d; \
-    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d; \
-    \
-    # The DHI apt mirror occasionally serves a Packages.gz whose size doesn't
-    # match the hash in the still-cached Release file ("File has unexpected
-    # size ... Mirror sync in progress?"). It self-heals within minutes, so
-    # retry apt-get update with backoff instead of failing the whole build.
-    i=0; \
-    until apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; do \
-        i=$((i+1)); \
-        if [ "$i" -ge 5 ]; then echo "apt-get update failed after 5 attempts" >&2; exit 1; fi; \
-        echo "apt-get update transient failure (attempt $i/5), retrying in 15s..."; \
-        sleep 15; \
-    done && \
-    apt-get install -y --no-install-recommends \
-        ghostscript \
-        libjpeg62-turbo libpng16-16 libtiff6 libwebp7 libopenjp2-7 \
-        libimagequant0 libheif1 liblcms2-2 \
-        libfreetype6 libharfbuzz0b libfribidi0 \
-        libxcb1 zlib1g libgif7 \
-        dumb-init \
-        libstdc++6 libgomp1 && \
-    \
-    # Phase 1 (ldd):   resolve .so paths from gs binary → copy directly by filesystem path.
-    #                   Immune to Debian t64 renames (libpng16-16 → libpng16-16t64, etc.)
-    # Phase 2 (dpkg-L): copy data files (CMaps, fonts, dumb-init binary) that ldd misses.
-    # See extract_deps.sh for details.
-    EXTRACT_DEPS_TARGET=/dpkg-export sh /tmp/extract_deps.sh /usr/bin/gs && \
-    \
-    # Generate ld.so.cache so the dynamic linker can find all .so files at runtime.
-    # Without this, libgs.so.10 fails to load its device plugins ("Unable to open
-    # the initial device") because the hardened runtime image has no ld.so.cache.
-    ldconfig && cp --parents /etc/ld.so.cache /dpkg-export/
-
 # Setup runtime directory for nonroot user (pre-configured in DHI, UID/GID 65532).
+USER 0
 RUN mkdir -p /container && \
-    chown -R nonroot:nonroot /container
+    chown -R 65532:65532 /container
 
 USER nonroot
 
@@ -157,7 +91,8 @@ RUN mkdir -p /container/backend/image_converter/presentation/web/static_site
 
 # Stage 3: FINAL RUNTIME
 # ------------------------------------------------------------------------------------------
-FROM dhi.io/debian-base:trixie-debian13@sha256:436787c2d77ed1ef1cfe3ce5848f3968244d8948463a29094e1e672da9a6fa24 AS final-stage
+# Provided via docker-bake.hcl named build context from docker/debian13-base.yml
+FROM runtime-base AS final-stage
 
 LABEL org.opencontainers.image.authors="Karim Zouine <mails.karimzouine@gmail.com>" \
       org.opencontainers.image.vendor="Karim Zouine" \
@@ -174,7 +109,6 @@ ENV U2NET_HOME=/container/.u2net
 
 WORKDIR /container
 
-COPY --from=backend-build-stage /dpkg-export/ /
 COPY --from=backend-build-stage --chown=65532:65532 /container/python /container/python
 COPY --from=backend-build-stage --chown=65532:65532 /container/venv /container/venv
 COPY --from=backend-build-stage --chown=65532:65532 /container/.u2net /container/.u2net

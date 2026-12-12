@@ -13,22 +13,19 @@ ensure-builder:
 # Multi-arch build used for release validation. The CI deployment workflow is
 # responsible for pushing published images.
 build: lint ensure-builder
-	docker buildx build \
+	REGISTRY="$(REGISTRY)" IMAGE="$(IMAGE)" TAG="$(TAG)" \
+	docker buildx bake \
 		--builder $(BUILDX_BUILDER) \
-		--platform linux/amd64,linux/arm64 \
-		--sbom="generator=docker/buildkit-syft-scanner:latest" \
-		--provenance="mode=max" \
-		-t $(IMAGE_REF) \
-		.
+		-f docker-bake.hcl \
+		app
 
 # Single-platform build loaded into the local Docker daemon, used by scan/local testing.
 build-local: lint ensure-builder
-	docker buildx build \
+	REGISTRY="$(REGISTRY)" IMAGE="$(IMAGE)" TAG="$(TAG)" LOCAL_PLATFORM="$(LOCAL_PLATFORM)" \
+	docker buildx bake \
 		--builder $(BUILDX_BUILDER) \
-		--platform $(LOCAL_PLATFORM) \
-		--load \
-		-t $(IMAGE_REF) \
-		.
+		-f docker-bake.hcl \
+		app-local
 
 scan: build-local
 	IMAGE_REF="$(IMAGE_REF)" ./scripts/runTrivyImageScan.sh
